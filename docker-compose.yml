@@ -1,0 +1,13 @@
+version: '3.8'
+
+services:
+  charonforms:
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+      - DB_NAME=charonforms.db
+      - ADMIN_API_KEY=supersecretkey
+    volumes:
+      - ./data:/app/data
+    restart: always
