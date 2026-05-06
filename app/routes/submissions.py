@@ -1,51 +1,70 @@
 from fastapi import APIRouter, Depends, HTTPException, Header, Request
-from sqlmodel import Session, select
+from sqlmodel import Session, select, or_
 from app.db.database import get_session
 from app.models.submission import Submission
 from app.models.project import Project
 from typing import List, Optional, Union
+from dataclasses import dataclass
 import os
 
 router = APIRouter()
 
 ADMIN_API_KEY = os.getenv("ADMIN_API_KEY", "changeme")
 
-async def get_current_project(
+@dataclass
+class AuthContext:
+    role: str  # "admin", "project_public", "project_private"
+    project_id: Optional[str] = None
+
+async def get_auth_context(
     x_api_key: Optional[str] = Header(None),
+    authorization: Optional[str] = Header(None),
     session: Session = Depends(get_session)
-) -> Union[str, Project]:
-    """
-    Returns 'admin' if master key is used, 
-    otherwise returns the Project object if a project key is used.
-    """
-    if not x_api_key:
+) -> AuthContext:
+    # Extract API Key from either header
+    api_key = x_api_key
+    if not api_key and authorization:
+        if authorization.startswith("Bearer "):
+            api_key = authorization.split(" ")[1]
+        else:
+            api_key = authorization
+
+    if not api_key:
         raise HTTPException(status_code=401, detail="API Key required")
     
-    if x_api_key == ADMIN_API_KEY:
-        return "admin"
+    if api_key == ADMIN_API_KEY:
+        return AuthContext(role="admin")
     
-    project = session.exec(select(Project).where(Project.api_key == x_api_key)).first()
+    # Check for project keys
+    project = session.exec(
+        select(Project).where(
+            or_(
+                Project.private_api_key == api_key,
+                Project.public_api_key == api_key
+            )
+        )
+    ).first()
+
     if not project:
         raise HTTPException(status_code=403, detail="Invalid API Key")
     
     if not project.is_active:
         raise HTTPException(status_code=403, detail="Project is inactive")
-        
-    return project
+
+    role = "project_private" if api_key == project.private_api_key else "project_public"
+    return AuthContext(role=role, project_id=project.project_id)
 
 @router.post("/submit", tags=["Public/Auth"])
 async def submit_form(
     request: Request,
     project_id: str,
     session: Session = Depends(get_session),
-    current_auth: Union[str, Project] = Depends(get_current_project)
+    auth: AuthContext = Depends(get_auth_context)
 ):
-    # Authorization check
-    if current_auth != "admin":
-        if current_auth.project_id != project_id:
+    if auth.role != "admin":
+        if auth.project_id != project_id:
             raise HTTPException(status_code=403, detail="Not authorized for this project")
 
-    # Determine data source
     content_type = request.headers.get("content-type", "")
     if "application/json" in content_type:
         data = await request.json()
@@ -53,19 +72,16 @@ async def submit_form(
         form_data = await request.form()
         data = dict(form_data)
 
-    # Honeypot Protection
     honeypot_fields = ["_honeypot", "website", "extra_info"]
     for field in honeypot_fields:
         if data.get(field):
             return {"status": "ok"}
 
-    # Clean payload
     payload = {k: v for k, v in data.items() if k not in honeypot_fields}
     
     if not payload:
         raise HTTPException(status_code=400, detail="Empty submission")
 
-    # Save to DB
     client_ip = request.client.host if request.client else None
     
     submission = Submission(
@@ -84,19 +100,20 @@ async def submit_form(
 def list_submissions(
     project_id: Optional[str] = None,
     session: Session = Depends(get_session),
-    current_auth: Union[str, Project] = Depends(get_current_project)
+    auth: AuthContext = Depends(get_auth_context)
 ):
+    if auth.role == "project_public":
+        raise HTTPException(status_code=403, detail="Public keys cannot read submissions")
+
     statement = select(Submission)
     
-    # Isolation logic
-    if current_auth == "admin":
+    if auth.role == "admin":
         if project_id:
             statement = statement.where(Submission.project_id == project_id)
     else:
-        # User can only see their own project
-        if project_id and project_id != current_auth.project_id:
+        if project_id and project_id != auth.project_id:
             raise HTTPException(status_code=403, detail="Not authorized for this project")
-        statement = statement.where(Submission.project_id == current_auth.project_id)
+        statement = statement.where(Submission.project_id == auth.project_id)
     
     results = session.exec(statement).all()
     return results
@@ -105,14 +122,16 @@ def list_submissions(
 def get_submission(
     submission_id: int,
     session: Session = Depends(get_session),
-    current_auth: Union[str, Project] = Depends(get_current_project)
+    auth: AuthContext = Depends(get_auth_context)
 ):
+    if auth.role == "project_public":
+        raise HTTPException(status_code=403, detail="Public keys cannot read submissions")
+
     submission = session.get(Submission, submission_id)
     if not submission:
         raise HTTPException(status_code=404, detail="Submission not found")
     
-    # Isolation check
-    if current_auth != "admin" and submission.project_id != current_auth.project_id:
+    if auth.role != "admin" and submission.project_id != auth.project_id:
         raise HTTPException(status_code=403, detail="Access denied")
         
     return submission

@@ -22,18 +22,19 @@ def create_project(
     session: Session = Depends(get_session),
     _ = Depends(verify_admin_key)
 ):
-    # Check if project_id exists
     existing = session.exec(select(Project).where(Project.project_id == project_id)).first()
     if existing:
         raise HTTPException(status_code=400, detail="Project ID already exists")
     
-    # Generate a random API key
-    api_key = secrets.token_urlsafe(32)
+    # Generate two keys
+    public_key = "pub_" + secrets.token_urlsafe(32)
+    private_key = "priv_" + secrets.token_urlsafe(32)
     
     project = Project(
         project_id=project_id,
         name=name,
-        api_key=api_key
+        public_api_key=public_key,
+        private_api_key=private_key
     )
     session.add(project)
     session.commit()
